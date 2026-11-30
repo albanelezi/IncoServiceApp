@@ -5682,7 +5682,7 @@ function _bilancOrderPayload(order) {
     // accessories of the order: Bilanc bills one line per goods article (boards invoice) and Σ qty × holes as drilling.
     // Sent only when the order has the field: without it the bridge keeps the invoices' accessory lines as they are.
     ...(Array.isArray(order.aksesoret) ? { accessories: order.aksesoret.map(a => ({
-      key: a.key || '', name: a.name || '', itemId: a.bilancItemId || '', qty: Number(a.qty) || 0, holes: Number(a.holes) || 0,
+      key: a.key || '', name: _accSq(a.name, a.section) || a.name || '', itemId: a.bilancItemId || '', qty: Number(a.qty) || 0, holes: Number(a.holes) || 0,
     })).filter(a => a.qty > 0) } : {}),
   };
 }
@@ -20650,12 +20650,47 @@ function _accAfterSave(order) {
   window._accTouched = false;
   renderAksesoret();
 }
+// Albanian names (the workshop's own words). The phrase that names the kind goes first, the brand / model / size stay:
+// "Camar left hanging bracket 806" → "Varëse majtas Camar 806", "Wood dowel 8x30" → "Kunja druri 8x30". A line that is
+// only a code (DL 19-118 500mm, 10/31.A100, 3DMAX Flutur) gets its section's word in front. The PDF name stays the key
+// (remembered links) and is shown under the Albanian one.
+const _ACC_SQ_SECTION = {
+  'connector': 'Lidhëse', 'drawer guide': 'Shina sirtaresh', 'hinge': 'Menteshe', 'hinge plate': 'Pllakë menteshe',
+  'leg leveler': 'Këmbë plastike', 'miscellaneous': 'Të ndryshme', 'shadowline channel': 'Gola', 'handle': 'Doreza',
+  'pull': 'Doreza', 'lighting': 'Ndriçim', 'shelf support': 'Tapa sergjeni', 'fastener': 'Vida',
+};
+const _ACC_SQ_RULES = [
+  [/\bleft hanging bracket\b/i, 'Varëse majtas'], [/\bright hanging bracket\b/i, 'Varëse djathtas'], [/\bhanging bracket\b/i, 'Varëse'],
+  [/\bshelf supports?(\s+regular)?\b/i, 'Tapa sergjeni'],
+  [/\bwood(en)? dowels?\b/i, 'Kunja druri'], [/\bdowels?\b/i, 'Kunja'],
+  [/\bhorizontal c[\s-]*shaped gola\b/i, 'Gola C horizontale'], [/\bhorizontal l[\s-]*shaped gola\b/i, 'Gola L horizontale'],
+  [/\bvertical c[\s-]*shaped gola\b/i, 'Gola C vertikale'], [/\bvertical l[\s-]*shaped gola\b/i, 'Gola L vertikale'],
+  [/\bc[\s-]*shaped gola\b/i, 'Gola C'], [/\bl[\s-]*shaped gola\b/i, 'Gola L'],
+  [/\bdrawer (guide|runner|slide)s?\b/i, 'Shina sirtaresh'], [/\bhinge plates?\b/i, 'Pllakë menteshe'], [/\bhinges?\b/i, 'Menteshe'],
+  [/\bleg levell?ers?\b/i, 'Këmbë plastike'], [/\bhandles?\b/i, 'Dorezë'], [/\bscrews?\b/i, 'Vida'],
+];
+const _ACC_SQ_WORDS = { black: 'e zezë', white: 'e bardhë', grey: 'gri', gray: 'gri', aluminium: 'alumin', aluminum: 'alumin', regular: '', left: 'majtas', right: 'djathtas' };
+function _accSq(name, section) {
+  const n = String(name || '').replace(/\s+/g, ' ').trim();
+  if (!n) return '';
+  for (const [re, sq] of _ACC_SQ_RULES) {
+    if (re.test(n)) return (sq + ' ' + n.replace(re, ' ')).replace(/\s+/g, ' ').replace(/\s+-\s*$/, '').trim();
+  }
+  const sec = _bcNorm(section);
+  const head = _ACC_SQ_SECTION[sec] || '';
+  const words = n.split(' ').map(w => { const k = w.toLowerCase(); return Object.prototype.hasOwnProperty.call(_ACC_SQ_WORDS, k) ? _ACC_SQ_WORDS[k] : w; }).filter(Boolean).join(' ');
+  // a bare code: the section's word in front (unless the name already says it, e.g. "Menteshe 3DMAX 110", "Minifix 15")
+  if (head && sec !== 'connector' && sec !== 'miscellaneous' && !_bcNorm(words).includes(_bcNorm(head).split(' ')[0].slice(0, 5))) return head + ' ' + words;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+function _accSecSq(section) { return _ACC_SQ_SECTION[_bcNorm(section)] || section || ''; }
+
 function _accHolesOf(list) {
   return Math.round((list || []).reduce((s, a) => s + (Number(a.qty) || 0) * (Number(a.holes) || 0), 0));
 }
 function _accHolesText(list) {
   const parts = (list || []).filter(a => (Number(a.qty) || 0) > 0 && (Number(a.holes) || 0) > 0)
-    .map(a => `${Number(a.qty)} ${a.name} × ${a.holes}`);
+    .map(a => `${Number(a.qty)} ${_accSq(a.name, a.section)} × ${a.holes}`);
   return parts.join(' + ');
 }
 function _accFmtQty(q) { const n = Number(q) || 0; return String(Math.round(n * 1000) / 1000).replace('.', ','); }
@@ -20908,8 +20943,8 @@ function _accImportRender() {
     if (r.removed) return;
     const miss = !r.itemId, sug = !!r.itemId && r.suggested;
     h += `<tr style="border-top:1px solid #eef0f4;${miss || sug ? 'background:#fffbeb;' : ''}">
-      <td style="padding:5px 8px;color:#5a667e;">${escHtml(r.section)}</td>
-      <td style="padding:5px 8px;font-weight:600;">${escHtml(r.name)}${r.qty !== r.pdfQty ? ` <span style="color:#8a93a6;font-weight:400">(PDF: ${_accFmtQty(r.pdfQty)})</span>` : ''}</td>
+      <td style="padding:5px 8px;color:#5a667e;" title="${escHtml(r.section)}">${escHtml(_accSecSq(r.section))}</td>
+      <td style="padding:5px 8px;"><div style="font-weight:600;">${escHtml(_accSq(r.name, r.section))}${r.qty !== r.pdfQty ? ` <span style="color:#8a93a6;font-weight:400">(PDF: ${_accFmtQty(r.pdfQty)})</span>` : ''}</div><div style="font-size:10px;color:#8a93a6;">${escHtml(r.name)}</div></td>
       <td style="padding:5px 8px;"><input type="number" min="0" step="any" value="${r.qty}" onchange="_accImportSet(${i},'qty',this.value)" style="width:80px;padding:4px 6px;border:1px solid #d4d8e0;border-radius:5px;font-family:inherit;font-size:11px;text-align:right;"></td>
       <td style="padding:5px 8px;"><select onchange="_accImportSet(${i},'itemId',this.value)" style="width:100%;max-width:380px;padding:4px 6px;border:1px solid ${miss || sug ? '#f59e0b' : '#d4d8e0'};border-radius:5px;font-family:inherit;font-size:11px;">${opts(r.itemId)}</select>${r.remembered ? ' <span title="Zgjedhur më parë për këtë emër" style="color:#1a7a4a">✓</span>' : sug ? ' <span title="Sugjerim sipas emrit — kontrolloje" style="color:#b45309;font-size:10px;">sugjerim</span>' : ''}</td>
       <td style="padding:5px 8px;color:#5a667e;white-space:nowrap;">${r.holes ? `${r.holes} × ${_accFmtQty(r.qty)} = <b>${_accFmtQty(r.holes * (Number(r.qty) || 0))}</b>` : '—'}</td>
@@ -20920,7 +20955,7 @@ function _accImportRender() {
   document.getElementById('acc-import-table').innerHTML = h;
   const sk = _accImport.skipped || [];
   document.getElementById('acc-import-skipped').innerHTML = sk.length
-    ? 'Nuk faturohen: ' + sk.map(x => `${escHtml(x.name)} (${_accFmtQty(x.qty)}) — ${escHtml(x.why)}`).join(' · ') : '';
+    ? 'Nuk faturohen: ' + sk.map(x => `${escHtml(_accSq(x.name, x.section))} [${escHtml(x.name)}] (${_accFmtQty(x.qty)}) — ${escHtml(x.why)}`).join(' · ') : '';
   _accImportUpdateHoles();
   const missing = live.filter(r => !r.itemId).length;
   const suggested = live.filter(r => r.itemId && r.suggested).length;
@@ -21004,7 +21039,7 @@ function renderAksesoret() {
     </select>`;
   };
   const rowsHtml = list.map(a => `<tr style="border-top:1px solid var(--border);">
-      <td style="padding:6px 8px;"><div style="font-weight:600;">${escHtml(a.name)}</div><div style="font-size:10px;color:var(--text3);">${escHtml(a.section || '')}${a.src ? ' · ' + escHtml(a.src) : ''}</div></td>
+      <td style="padding:6px 8px;"><div style="font-weight:600;">${escHtml(_accSq(a.name, a.section))}</div><div style="font-size:10px;color:var(--text3);">${escHtml(a.name)} · ${escHtml(_accSecSq(a.section))}${a.src ? ' · ' + escHtml(a.src) : ''}</div></td>
       <td style="padding:6px 8px;">${sel(a)}</td>
       <td style="padding:6px 8px;"><input type="number" min="0" step="any" value="${Number(a.qty) || 0}" ${ro ? 'disabled' : ''} onchange="_accSet('${escHtml(a.id)}','qty',this.value)" style="width:80px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;font-size:11px;text-align:right;background:var(--surface,#fff);color:inherit;"></td>
       <td style="padding:6px 8px;font-size:11px;color:var(--text2);white-space:nowrap;">${a.holes ? `${a.holes} × ${_accFmtQty(a.qty)} = ${_accFmtQty(a.holes * (Number(a.qty) || 0))}` : '—'}</td>
@@ -21039,7 +21074,7 @@ function _accRemove(id) {
   const list = window._orderAksesoret || [];
   const i = list.findIndex(x => x.id === id);
   if (i < 0) return;
-  if (!confirm(`Të hiqet "${list[i].name}" nga aksesorët e porosisë?`)) return;
+  if (!confirm(`Të hiqet "${_accSq(list[i].name, list[i].section)}" nga aksesorët e porosisë?`)) return;
   list.splice(i, 1);
   window._accTouched = true;
   renderAksesoret();
