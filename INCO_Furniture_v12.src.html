@@ -4320,7 +4320,7 @@ function fullFingerprint(order) {
   const _projFp = (typeof document !== 'undefined' && document.getElementById('bilanc-project'))
     ? (document.getElementById('bilanc-project').value || '') : '';
   // The order's accessories (article, quantity): adding or changing them is an unsaved change too.
-  const _accFp = (window._orderAksesoret || []).map(a => [a.key, a.bilancItemId || '', Number(a.qty) || 0]);
+  const _accFp = [(window._orderAksesoret || []).map(a => [a.key, a.bilancItemId || '', Number(a.qty) || 0, a.price == null ? null : Number(a.price)]), window._orderAksCmime || null];
   return JSON.stringify({ note: _noteFp, project: _projFp, blocks, aks: _accFp });
 }
 
@@ -5514,8 +5514,9 @@ async function persistOrder(order, opts) {
       // server's — another tab may have added some meanwhile, and an order without them stays without them (its
       // Bilanc invoices then keep their accessory lines; see the bridge).
       if (opts && opts.keepServerAksesoret) {
-        const sv = cur.exists ? (cur.data() || {}).aksesoret : undefined;
-        if (Array.isArray(sv)) order.aksesoret = sv; else delete order.aksesoret;
+        const svd = cur.exists ? (cur.data() || {}) : {};
+        if (Array.isArray(svd.aksesoret)) order.aksesoret = svd.aksesoret; else delete order.aksesoret;
+        if (svd.aksCmime && typeof svd.aksCmime === 'object') order.aksCmime = svd.aksCmime; else delete order.aksCmime;
       }
       tx.set(ref, order);
       tx.set(db.collection('porosite_index').doc(idStr), _summaryOfOrder(order));
@@ -5681,9 +5682,20 @@ function _bilancOrderPayload(order) {
     sections, user: _bilancUser(),
     // accessories of the order: Bilanc bills one line per goods article (boards invoice) and Σ qty × holes as drilling.
     // Sent only when the order has the field: without it the bridge keeps the invoices' accessory lines as they are.
-    ...(Array.isArray(order.aksesoret) ? { accessories: order.aksesoret.map(a => ({
-      key: a.key || '', name: _accSq(a.name, a.section) || a.name || '', itemId: a.bilancItemId || '', qty: Number(a.qty) || 0, holes: Number(a.holes) || 0,
-    })).filter(a => a.qty > 0) } : {}),
+    ...(Array.isArray(order.aksesoret) ? (() => {
+      const pr = _accPricing(order.aksesoret, order.aksCmime);
+      return {
+        accessories: order.aksesoret.map(a => ({
+          key: a.key || '', name: _accSq(a.name, a.section) || a.name || '', itemId: a.bilancItemId || '', qty: Number(a.qty) || 0, holes: Number(a.holes) || 0,
+          price: (typeof a.price === 'number' && isFinite(a.price)) ? a.price : null,
+        })).filter(a => a.qty > 0),
+        // one line per service (priced in the popup / card) + projektim, on the services invoice
+        accessoryServices: [
+          ...pr.services.map(sv => ({ key: sv.key, name: sv.desc, qty: sv.qty, price: sv.price })),
+          ...(pr.projAmount > 0 ? [{ key: 'projektim', name: `Projektim: ${_accFmtQty(pr.projPct)}% e aksesorëve dhe shërbimeve (${_accFmtLek(pr.projBase)})`, qty: 1, price: pr.projAmount }] : []),
+        ],
+      };
+    })() : {}),
   };
 }
 
@@ -6600,6 +6612,7 @@ async function openOrder(id, opts) {
   window._editingOrderFingerprint = structuralFingerprint({ blocks });
   // the order's accessories (before the baseline: they are part of the unsaved-changes check)
   window._orderAksesoret = Array.isArray(order.aksesoret) ? JSON.parse(JSON.stringify(order.aksesoret)) : [];
+  window._orderAksCmime = order.aksCmime && typeof order.aksCmime === 'object' ? Object.assign({}, order.aksCmime) : null;
   window._accTouched = false;
   renderAksesoret();
   // Capture full fingerprint (incl. comments) as the unsaved-changes baseline.
@@ -6780,6 +6793,7 @@ function resetOrderForm() {
   if (_noteReset) _noteReset.value = '';
   _bilancSetProjectField('', '');
   window._orderAksesoret = [];
+  window._orderAksCmime = null;
   window._accTouched = false;
   renderAksesoret();
   document.getElementById('data').value = new Date().toISOString().split('T')[0];
@@ -6970,8 +6984,10 @@ async function _saveOrderToStorageInner() {
     blocks: stripTransientFromBlocks(blocks),
     blockIdCtr,
     priceSnapshot,
-    // accessories of the order (hardware-list PDF): billed by Bilanc on the boards invoice, drilling on the services one
+    // accessories of the order (hardware list): billed by Bilanc on the boards invoice, services + projektim on the
+    // services one, with the order's prices (aksCmime)
     aksesoret: _accForSave(),
+    aksCmime: window._orderAksCmime ? Object.assign({}, window._orderAksCmime) : null,
   };
   if(editId) {
     // Preserve the per-customer fatura that was loaded into the form (the
@@ -20631,9 +20647,120 @@ function openOrderFromKanban() {
 // wood dowel × 2 — as "Shërbim forimi" on the machining invoice. Articles are created in Bilanc only.
 // ═══════════════════════════════════════════════════════════════
 window._orderAksesoret = window._orderAksesoret || [];
-const _accImport = { rows: null, skipped: null, meta: null, file: '' };
-let _accGoodsCache = null;   // Bilanc goods articles [{ id, name }] (boards and edge band left out)
+window._orderAksCmime = window._orderAksCmime || null;   // the order's service prices + projektim % (see _ACC_RATE_DEFAULTS)
+const _accImport = { rows: null, skipped: null, meta: null, file: '', cmime: null };
+let _accGoodsCache = null;   // Bilanc goods articles [{ id, name, price }] (boards and edge band left out)
 let _accLinksCache = null;   // remembered links { [key]: { itemId, name } }
+let _accRatesCache = null;   // remembered default prices (Bilanc settings.service.accessoryRates)
+
+// Services for the hardware (user, 2026-12-01), lek per piece: a minifix set 250, a wood dowel 100, a hinge 400, a drawer
+// 500 (one drawer guide = one drawer), a shelf 500 (one shelf = 4 shelf supports). Projektim = projPct % of
+// (accessories + these services), billed to the client. Prices and % are changeable in the popup / on the order card;
+// a changed one becomes the default for the next orders (remembered in Bilanc).
+const _ACC_RATE_DEFAULTS = { minifix: 250, dowel: 100, hinge: 400, drawer: 500, shelf: 500, projPct: 0 };
+const _ACC_SVC = [
+  { key: 'minifix', name: 'Forim minifix', unit: 'copë' },
+  { key: 'dowel', name: 'Forim kunja druri', unit: 'copë' },
+  { key: 'hinge', name: 'Forim menteshe', unit: 'copë' },
+  { key: 'drawer', name: 'Forim sirtari', unit: 'sirtarë' },
+  { key: 'shelf', name: 'Forim sergjeni', unit: 'sergjenë' },
+];
+// which service an accessory brings (null: none)
+function _accSvcKind(a) {
+  const n = _bcNorm(a && a.name), sec = _bcNorm(a && a.section);
+  if (/hinge plate/.test(sec) || /miscellaneous/.test(sec)) return null;
+  if (/\bminifix/.test(n) && !/\b(bolt|pin|bulon|vid)/.test(n)) return 'minifix';
+  if (/\b(dowel|kunj|tipl)/.test(n)) return 'dowel';
+  if (sec === 'hinge' || (/\b(hinge|mentesh)/.test(n) && !/plate|pllak/.test(n))) return 'hinge';
+  if (sec === 'drawer guide' || /\bdrawer (guide|runner|slide)|shin\w* sirtar/.test(n)) return 'drawer';
+  if (sec === 'shelf support' || /shelf support|tapa sergjen/.test(n)) return 'shelf';
+  return null;
+}
+function _accRates(cm) { return Object.assign({}, _ACC_RATE_DEFAULTS, _accRatesCache || {}, cm || {}); }
+function _accArticlePrice(id) { const g = (_accGoodsCache || []).find(x => x.id === id); return g ? (Number(g.price) || 0) : null; }
+function _accUnitPrice(a) {
+  if (typeof a.price === 'number' && isFinite(a.price)) return a.price;
+  const ap = a.bilancItemId ? _accArticlePrice(a.bilancItemId) : null;
+  return ap == null ? 0 : ap;
+}
+const _r2 = v => Math.round((Number(v) || 0) * 100) / 100;
+// Everything the popup / card shows and Bilanc bills, from a list of accessories and the order's prices.
+function _accPricing(list, cm) {
+  const rates = _accRates(cm);
+  const live = (list || []).filter(a => a && !a.removed && (Number(a.qty) || 0) > 0);
+  let accTotal = 0;
+  const count = {};
+  for (const a of live) {
+    if (a.bilancItemId || a.itemId) accTotal += _r2((Number(a.qty) || 0) * _accUnitPrice(a.bilancItemId ? a : { ...a, bilancItemId: a.itemId }));
+    const k = _accSvcKind(a);
+    if (k) count[k] = (count[k] || 0) + (Number(a.qty) || 0);
+  }
+  const services = [];
+  for (const d of _ACC_SVC) {
+    const c = count[d.key] || 0;
+    if (!(c > 0)) continue;
+    const qty = d.key === 'shelf' ? Math.ceil(c / 4) : Math.round(c * 1000) / 1000;
+    const price = Number(rates[d.key]) || 0;
+    const calc = d.key === 'shelf' ? `${_accFmtQty(c)} tapa ÷ 4 = ${qty} ${d.unit}` : `${_accFmtQty(qty)} ${d.unit}`;
+    services.push({ key: d.key, name: d.name, unit: d.unit, qty, price, total: _r2(qty * price), calc, desc: `${d.name}: ${calc} × ${_accFmtQty(price)} lek` });
+  }
+  const svcTotal = _r2(services.reduce((x, v) => x + v.total, 0));
+  const projPct = Number(rates.projPct) || 0;
+  const projBase = _r2(accTotal + svcTotal);
+  const projAmount = _r2(projBase * projPct / 100);
+  return { rates, accTotal: _r2(accTotal), services, svcTotal, projPct, projBase, projAmount, grand: _r2(projBase + projAmount) };
+}
+function _accFmtLek(v) { return (Math.round((Number(v) || 0) * 100) / 100).toLocaleString('sq-AL', { maximumFractionDigits: 2 }) + ' lek'; }
+// The services + projektim panel (scope 'imp' = the popup's working prices, 'ord' = the order's).
+function _accSvcPanelHtml(pr, scope, ro) {
+  const inp = (key, val, w) => `<input type="number" min="0" step="any" value="${Number(val) || 0}" ${ro ? 'disabled' : ''} onchange="_accRateSet('${scope}','${key}',this.value)" style="width:${w || 80}px;padding:3px 6px;border:1px solid #d4d8e0;border-radius:5px;font-family:inherit;font-size:11px;text-align:right;">`;
+  const rows = pr.services.map(sv => `<tr><td style="padding:3px 8px;">${escHtml(sv.name)}</td><td style="padding:3px 8px;color:#5a667e;">${escHtml(sv.calc)}</td><td style="padding:3px 8px;">${inp(sv.key, sv.price)} lek</td><td style="padding:3px 8px;text-align:right;font-weight:600;">${_accFmtLek(sv.total)}</td></tr>`).join('');
+  return `<div style="font-weight:700;margin-bottom:4px;">Shërbimet dhe projektimi</div>
+    <table style="width:100%;border-collapse:collapse;font-size:11px;">
+      ${rows || '<tr><td style="padding:3px 8px;color:#8a93a6;" colspan="4">Asnjë shërbim (minifix, kunja, menteshe, sirtarë, sergjenë).</td></tr>'}
+      <tr style="border-top:1px solid #d4d8e0;"><td style="padding:5px 8px;">Projektim</td><td style="padding:5px 8px;color:#5a667e;">${inp('projPct', pr.projPct, 64)} % e (aksesorë ${_accFmtLek(pr.accTotal)} + shërbime ${_accFmtLek(pr.svcTotal)})</td><td></td><td style="padding:5px 8px;text-align:right;font-weight:600;">${_accFmtLek(pr.projAmount)}</td></tr>
+      <tr style="border-top:2px solid #1a2237;"><td style="padding:5px 8px;font-weight:700;" colspan="3">Gjithsej aksesorë + shërbime + projektim</td><td style="padding:5px 8px;text-align:right;font-weight:800;">${_accFmtLek(pr.grand)}</td></tr>
+    </table>
+    <div style="font-size:10px;color:#8a93a6;margin-top:4px;">Shërbimet dhe projektimi faturohen te fatura e shërbimeve; aksesorët te fatura e pllakave. Çmimet / % që ndryshon mbahen mend për porositë e tjera.</div>`;
+}
+async function _accLoadRates(force) {
+  if (_accRatesCache && !force) return _accRatesCache;
+  try {
+    const b = await _bilancReady();
+    _accRatesCache = (typeof b.readAccessoryRates === 'function') ? (await b.readAccessoryRates()) || {} : {};
+  } catch (_) { if (!_accRatesCache) _accRatesCache = null; }
+  return _accRatesCache || {};
+}
+// remember the prices / % that differ from the current defaults
+async function _accSaveRates(cm) {
+  const cur = _accRates(null);
+  const changed = {};
+  for (const k of Object.keys(_ACC_RATE_DEFAULTS)) if (cm && typeof cm[k] === 'number' && isFinite(cm[k]) && cm[k] >= 0 && cm[k] !== cur[k]) changed[k] = cm[k];
+  if (!Object.keys(changed).length) return;
+  try {
+    const b = await _bilancReady();
+    if (typeof b.saveAccessoryRates !== 'function') return;
+    await b.saveAccessoryRates(changed);
+    _accRatesCache = Object.assign({}, _accRatesCache || {}, changed);
+  } catch (e) {
+    console.warn('[INCO] accessory rates not saved', e);
+    shellToast('Çmimet e shërbimeve nuk u ruajtën si parazgjedhje (' + (e.message || 'rrjeti') + ').', 'err');
+  }
+}
+function _accRateSet(scope, key, val) {
+  const v = parseFloat(String(val).replace(',', '.'));
+  const num = isFinite(v) && v >= 0 ? _r2(v) : 0;
+  if (scope === 'imp') {
+    _accImport.cmime = Object.assign({}, _accImport.cmime || _accRates(window._orderAksCmime), { [key]: num });
+    _accImportRender();
+    return;
+  }
+  if (_accReadOnly()) { renderAksesoret(); return; }
+  window._orderAksCmime = Object.assign({}, _accRates(window._orderAksCmime), { [key]: num });
+  window._accTouched = true;
+  _accSaveRates({ [key]: num });
+  renderAksesoret();
+}
 
 function _accKey(name) { return _bcNorm(name).slice(0, 300); }
 // holes to drill per piece: minifix 3 (the pair), wood dowel 2; anything else 0 (shelf supports / hinges: later).
@@ -20647,6 +20774,7 @@ function _accHolesPer(name) {
 // After a save: the editor shows what was written (the server's accessories when this editor did not touch them).
 function _accAfterSave(order) {
   window._orderAksesoret = Array.isArray(order.aksesoret) ? JSON.parse(JSON.stringify(order.aksesoret)) : [];
+  window._orderAksCmime = order.aksCmime ? Object.assign({}, order.aksCmime) : null;
   window._accTouched = false;
   renderAksesoret();
 }
@@ -20702,6 +20830,7 @@ function _accForSave() {
     id: String(a.id || ''), key: String(a.key || ''), name: String(a.name || ''), section: String(a.section || ''),
     qty: Math.round((Number(a.qty) || 0) * 1000) / 1000, pdfQty: Number(a.pdfQty) || 0,
     bilancItemId: String(a.bilancItemId || ''), itemName: String(a.itemName || ''), holes: Number(a.holes) || 0,
+    price: (typeof a.price === 'number' && isFinite(a.price)) ? _r2(a.price) : null,
     src: String(a.src || ''), addedAt: String(a.addedAt || ''),
   })).filter(a => a.key && a.qty > 0);
 }
@@ -20716,7 +20845,7 @@ async function _accLoadGoods(force) {
   const boardIds = new Set(Object.keys((typeof _BILANC_ITEM_INDEX === 'object' && _BILANC_ITEM_INDEX) || {}));
   try { for (const t of (loadPrices().tenies || [])) if (t && t.itemId) boardIds.add(t.itemId); } catch (_) {}
   _accGoodsCache = (items || []).filter(it => it && it.type !== 'service' && it.active !== false && it.name && !boardIds.has(it.id) && !_bcSection(it.name))
-    .map(it => ({ id: it.id, name: String(it.name).trim() }))
+    .map(it => ({ id: it.id, name: String(it.name).trim(), price: Number(it.salesPrice) || 0 }))
     .sort((a, b) => a.name.localeCompare(b.name, 'sq'));
   return _accGoodsCache;
 }
@@ -20883,8 +21012,8 @@ function _accImportOpen() {
   const fi = document.getElementById('acc-import-file');
   fi.value = '';
   fi.onchange = e => _accImportOnFile(e.target.files[0]);
-  // read Bilanc's articles and the remembered links meanwhile
-  _accLoadGoods().catch(() => {}); _accLoadLinks().catch(() => {});
+  // read Bilanc's articles, the remembered links and default prices meanwhile
+  _accLoadGoods().catch(() => {}); _accLoadLinks().catch(() => {}); _accLoadRates().catch(() => {});
 }
 function _accImportClose() { document.getElementById('acc-import-overlay').style.display = 'none'; }
 async function _accImportOnFile(file) {
@@ -20906,6 +21035,8 @@ async function _accImportOnFile(file) {
     let goods = [], links = {}, loadErr = '';
     try { goods = await _accLoadGoods(); } catch (e) { loadErr = 'Artikujt e Bilanc nuk u lexuan (' + (e.message || 'rrjeti') + '): mund t\'i zgjedhësh më vonë te porosia.'; }
     try { links = await _accLoadLinks(); } catch (_) { links = {}; }
+    await _accLoadRates();
+    _accImport.cmime = _accRates(window._orderAksCmime);   // the order's prices, else the remembered defaults
     _accImport.file = file.name || '';
     _accImport.meta = parsed.meta;
     _accImport.skipped = parsed.skipped;
@@ -20914,7 +21045,8 @@ async function _accImportOnFile(file) {
       const link = links[key];
       const linked = link && goods.some(g => g.id === link.itemId) ? link.itemId : '';
       const guess = linked ? '' : _accGuess(r, goods);
-      return { ...r, key, pdfQty: r.qty, holes: _accHolesPer(r.name), itemId: linked || guess, remembered: !!linked, suggested: !!guess, removed: false };
+      const itemId = linked || guess;
+      return { ...r, key, pdfQty: r.qty, holes: _accHolesPer(r.name), itemId, price: itemId ? _accArticlePrice(itemId) : null, priceSet: false, remembered: !!linked, suggested: !!guess, removed: false };
     });
     _accImport.loadErr = loadErr;
     _accImportRender();
@@ -20938,7 +21070,7 @@ function _accImportRender() {
   const opts = (sel) => `<option value="">— pa artikull (nuk faturohet) —</option>` +
     goods.map(g => `<option value="${escHtml(g.id)}"${g.id === sel ? ' selected' : ''}>${escHtml(g.name)}</option>`).join('');
   const th = 'style="text-align:left;padding:6px 8px;background:#f4f6fa;position:sticky;top:0;font-weight:700;font-size:10.5px;color:#5a667e;"';
-  let h = `<thead><tr><th ${th}>Seksioni</th><th ${th}>Aksesori (PDF)</th><th ${th}>Sasia</th><th ${th}>Artikulli në Bilanc</th><th ${th}>Forime</th><th ${th}></th></tr></thead><tbody>`;
+  let h = `<thead><tr><th ${th}>Seksioni</th><th ${th}>Aksesori (PDF)</th><th ${th}>Sasia</th><th ${th}>Artikulli në Bilanc</th><th ${th}>Çmimi</th><th ${th}>Vlera</th><th ${th}>Shërbimi</th><th ${th}></th></tr></thead><tbody>`;
   rows.forEach((r, i) => {
     if (r.removed) return;
     const miss = !r.itemId, sug = !!r.itemId && r.suggested;
@@ -20947,7 +21079,9 @@ function _accImportRender() {
       <td style="padding:5px 8px;"><div style="font-weight:600;">${escHtml(_accSq(r.name, r.section))}${r.qty !== r.pdfQty ? ` <span style="color:#8a93a6;font-weight:400">(PDF: ${_accFmtQty(r.pdfQty)})</span>` : ''}</div><div style="font-size:10px;color:#8a93a6;">${escHtml(r.name)}</div></td>
       <td style="padding:5px 8px;"><input type="number" min="0" step="any" value="${r.qty}" onchange="_accImportSet(${i},'qty',this.value)" style="width:80px;padding:4px 6px;border:1px solid #d4d8e0;border-radius:5px;font-family:inherit;font-size:11px;text-align:right;"></td>
       <td style="padding:5px 8px;"><select onchange="_accImportSet(${i},'itemId',this.value)" style="width:100%;max-width:380px;padding:4px 6px;border:1px solid ${miss || sug ? '#f59e0b' : '#d4d8e0'};border-radius:5px;font-family:inherit;font-size:11px;">${opts(r.itemId)}</select>${r.remembered ? ' <span title="Zgjedhur më parë për këtë emër" style="color:#1a7a4a">✓</span>' : sug ? ' <span title="Sugjerim sipas emrit — kontrolloje" style="color:#b45309;font-size:10px;">sugjerim</span>' : ''}</td>
-      <td style="padding:5px 8px;color:#5a667e;white-space:nowrap;">${r.holes ? `${r.holes} × ${_accFmtQty(r.qty)} = <b>${_accFmtQty(r.holes * (Number(r.qty) || 0))}</b>` : '—'}</td>
+      <td style="padding:5px 8px;white-space:nowrap;"><input type="number" min="0" step="any" value="${r.price == null ? '' : r.price}" placeholder="—" ${r.itemId ? '' : 'disabled'} onchange="_accImportSet(${i},'price',this.value)" style="width:84px;padding:4px 6px;border:1px solid #d4d8e0;border-radius:5px;font-family:inherit;font-size:11px;text-align:right;"> lek</td>
+      <td style="padding:5px 8px;text-align:right;white-space:nowrap;font-weight:600;">${r.itemId ? _accFmtLek((Number(r.qty) || 0) * (Number(r.price) || 0)) : '—'}</td>
+      <td style="padding:5px 8px;color:#5a667e;white-space:nowrap;">${(() => { const k = _accSvcKind(r); const d = _ACC_SVC.find(x => x.key === k); return d ? escHtml(d.name) : '—'; })()}</td>
       <td style="padding:5px 8px;text-align:right;"><button onclick="_accImportRemove(${i})" title="Hiqe këtë rresht" style="background:none;border:1px solid #f1c4c4;color:#dc2626;border-radius:5px;cursor:pointer;padding:2px 7px;">×</button></td>
     </tr>`;
   });
@@ -20965,18 +21099,24 @@ function _accImportRender() {
     missing ? `${missing} aksesorë pa artikull: nuk faturohen derisa t'i zgjedhësh (artikujt krijohen te Bilanc → Artikujt, pastaj "Rifresko artikujt").` : '',
   ].filter(Boolean).join(' ');
 }
+// The services + projektim of the whole order after this PDF (what the order has + these rows), with editable prices.
 function _accImportUpdateHoles() {
-  const live = (_accImport.rows || []).filter(r => !r.removed);
-  const n = _accHolesOf(live);
-  document.getElementById('acc-import-holes').innerHTML = n
-    ? `Forime nga ky PDF: <b>${n}</b> vrima (${escHtml(_accHolesText(live))}) — faturohen si "Shërbim forimi" te fatura e shërbimeve.`
-    : 'Forime: asnjë (vetëm minifix × 3 dhe kunja druri × 2 numërohen).';
+  const live = (_accImport.rows || []).filter(r => !r.removed).map(r => ({ ...r, bilancItemId: r.itemId }));
+  const all = [...(window._orderAksesoret || []), ...live];
+  const pr = _accPricing(all, _accImport.cmime);
+  const own = (window._orderAksesoret || []).length ? '<div style="font-size:10px;color:#5b3a8c;margin-bottom:4px;">Llogaritur për të gjithë aksesorët e porosisë (ata që ka + ky PDF).</div>' : '';
+  document.getElementById('acc-import-holes').innerHTML = own + _accSvcPanelHtml(pr, 'imp', false);
 }
 function _accImportSet(i, field, val) {
   const r = (_accImport.rows || [])[i];
   if (!r) return;
   if (field === 'qty') { const q = parseFloat(String(val).replace(',', '.')); r.qty = isFinite(q) && q >= 0 ? q : 0; _accImportRender(); return; }
-  if (field === 'itemId') { r.itemId = val || ''; r.remembered = false; r.suggested = false; _accImportRender(); }
+  if (field === 'price') { const q = parseFloat(String(val).replace(',', '.')); r.price = isFinite(q) && q >= 0 ? _r2(q) : null; r.priceSet = r.price != null; _accImportRender(); return; }
+  if (field === 'itemId') {
+    r.itemId = val || ''; r.remembered = false; r.suggested = false;
+    if (!r.priceSet) r.price = r.itemId ? _accArticlePrice(r.itemId) : null;   // the article's price unless typed
+    _accImportRender();
+  }
 }
 function _accImportRemove(i) {
   const r = (_accImport.rows || [])[i];
@@ -20985,7 +21125,10 @@ function _accImportRemove(i) {
 async function _accImportRefreshItems() {
   try { await _accLoadGoods(true); shellToast('Artikujt e Bilanc u rifreskuan ✓', 'ok'); }
   catch (e) { shellToast('Bilanc nuk u arrit: ' + (e.message || e), 'err'); return; }
-  for (const r of (_accImport.rows || [])) if (!r.itemId) { r.itemId = _accGuess(r, _accGoodsCache); r.suggested = !!r.itemId; }
+  for (const r of (_accImport.rows || [])) {
+    if (!r.itemId) { r.itemId = _accGuess(r, _accGoodsCache); r.suggested = !!r.itemId; }
+    if (r.itemId && !r.priceSet) r.price = _accArticlePrice(r.itemId);
+  }
   _accImportRender();
 }
 function _accImportConfirm() {
@@ -20998,20 +21141,25 @@ function _accImportConfirm() {
   let added = 0, merged = 0;
   rows.forEach((r, i) => {
     const itemName = r.itemId ? _accItemName(r.itemId) : '';
+    const price = r.itemId && r.price != null ? _r2(r.price) : null;
     const same = list.find(a => a.key === r.key && (a.bilancItemId || '') === (r.itemId || ''));
     if (same) {
       same.qty = Math.round(((Number(same.qty) || 0) + Number(r.qty)) * 1000) / 1000;
       same.pdfQty = (Number(same.pdfQty) || 0) + (Number(r.pdfQty) || 0);
       if (itemName) same.itemName = itemName;
+      if (price != null) same.price = price;
       merged++;
     } else {
       list.push({ id: 'acc_' + Date.now().toString(36) + '_' + i, key: r.key, name: r.name, section: r.section, qty: Number(r.qty), pdfQty: Number(r.pdfQty) || 0,
-        bilancItemId: r.itemId || '', itemName, holes: r.holes, src: _accImport.file, addedAt: now });
+        bilancItemId: r.itemId || '', itemName, holes: r.holes, price, src: _accImport.file, addedAt: now });
       added++;
     }
     if (r.itemId) links[r.key] = { itemId: r.itemId, name: r.name };
   });
   _accSaveLinks(links);
+  // the order's service prices + projektim %: those of the popup; changed ones become the defaults
+  window._orderAksCmime = Object.assign({}, _accImport.cmime || _accRates(window._orderAksCmime));
+  _accSaveRates(window._orderAksCmime);
   window._accTouched = true;
   _accImportClose();
   renderAksesoret();
@@ -21028,7 +21176,8 @@ function renderAksesoret() {
   const ro = _accReadOnly();
   const goods = _accGoodsCache;
   if (!goods) _accLoadGoods().then(() => renderAksesoret()).catch(() => {});
-  const holes = _accHolesOf(list);
+  if (!_accRatesCache && !window._orderAksCmime) _accLoadRates().then(() => renderAksesoret()).catch(() => {});
+  const pr = _accPricing(list, window._orderAksCmime);
   const sel = (a) => {
     if (!goods) return `<span>${escHtml(a.itemName || '—')}</span>`;
     const known = !a.bilancItemId || goods.some(g => g.id === a.bilancItemId);
@@ -21042,28 +21191,32 @@ function renderAksesoret() {
       <td style="padding:6px 8px;"><div style="font-weight:600;">${escHtml(_accSq(a.name, a.section))}</div><div style="font-size:10px;color:var(--text3);">${escHtml(a.name)} · ${escHtml(_accSecSq(a.section))}${a.src ? ' · ' + escHtml(a.src) : ''}</div></td>
       <td style="padding:6px 8px;">${sel(a)}</td>
       <td style="padding:6px 8px;"><input type="number" min="0" step="any" value="${Number(a.qty) || 0}" ${ro ? 'disabled' : ''} onchange="_accSet('${escHtml(a.id)}','qty',this.value)" style="width:80px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;font-size:11px;text-align:right;background:var(--surface,#fff);color:inherit;"></td>
-      <td style="padding:6px 8px;font-size:11px;color:var(--text2);white-space:nowrap;">${a.holes ? `${a.holes} × ${_accFmtQty(a.qty)} = ${_accFmtQty(a.holes * (Number(a.qty) || 0))}` : '—'}</td>
+      <td style="padding:6px 8px;white-space:nowrap;"><input type="number" min="0" step="any" value="${a.bilancItemId ? _accUnitPrice(a) : ''}" placeholder="—" ${ro || !a.bilancItemId ? 'disabled' : ''} onchange="_accSet('${escHtml(a.id)}','price',this.value)" style="width:84px;padding:4px 6px;border:1px solid var(--border);border-radius:5px;font-size:11px;text-align:right;background:var(--surface,#fff);color:inherit;"> lek</td>
+      <td style="padding:6px 8px;text-align:right;white-space:nowrap;font-weight:600;">${a.bilancItemId ? _accFmtLek((Number(a.qty) || 0) * _accUnitPrice(a)) : '—'}</td>
       <td style="padding:6px 8px;text-align:right;">${ro ? '' : `<button onclick="_accRemove('${escHtml(a.id)}')" title="Hiqe" style="background:none;border:1px solid #f1c4c4;color:#dc2626;border-radius:5px;cursor:pointer;padding:2px 7px;">×</button>`}</td>
     </tr>`).join('');
   const missing = list.filter(a => !a.bilancItemId).length;
   card.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
       <div class="section-title" style="margin:0;">Aksesorët (${list.length})</div>
-      <div style="font-size:11px;color:var(--text2);">Forime: <b>${holes}</b> vrima${holes ? ' (' + escHtml(_accHolesText(list)) + ')' : ''}</div>
+      <div style="font-size:11px;color:var(--text2);">Aksesorë <b>${_accFmtLek(pr.accTotal)}</b> · shërbime <b>${_accFmtLek(pr.svcTotal)}</b> · projektim <b>${_accFmtLek(pr.projAmount)}</b> · gjithsej <b>${_accFmtLek(pr.grand)}</b></div>
     </div>
-    <div style="font-size:10.5px;color:var(--text3);margin-bottom:8px;">Faturohen në Bilanc te fatura e pllakave (mall nga Magazina Qendrore); forimet si "Shërbim forimi" te fatura e shërbimeve. Ruaj porosinë pas ndryshimeve.${missing ? ` <span style="color:#b45309">${missing} pa artikull: nuk faturohen.</span>` : ''}</div>
+    <div style="font-size:10.5px;color:var(--text3);margin-bottom:8px;">Aksesorët faturohen në Bilanc te fatura e pllakave (mall nga Magazina Qendrore); shërbimet dhe projektimi te fatura e shërbimeve. Ruaj porosinë pas ndryshimeve.${missing ? ` <span style="color:#b45309">${missing} pa artikull: nuk faturohen.</span>` : ''}</div>
     <table style="width:100%;border-collapse:collapse;font-size:11.5px;">
-      <thead><tr style="text-align:left;font-size:10px;color:var(--text3);"><th style="padding:4px 8px;">Aksesori (PDF)</th><th style="padding:4px 8px;">Artikulli në Bilanc</th><th style="padding:4px 8px;">Sasia</th><th style="padding:4px 8px;">Forime</th><th></th></tr></thead>
+      <thead><tr style="text-align:left;font-size:10px;color:var(--text3);"><th style="padding:4px 8px;">Aksesori (PDF)</th><th style="padding:4px 8px;">Artikulli në Bilanc</th><th style="padding:4px 8px;">Sasia</th><th style="padding:4px 8px;">Çmimi</th><th style="padding:4px 8px;text-align:right;">Vlera</th><th></th></tr></thead>
       <tbody>${rowsHtml}</tbody>
-    </table>`;
+    </table>
+    <div style="margin-top:10px;padding:8px 10px;background:var(--surface2,#f4f6fa);border-radius:6px;color:inherit;">${_accSvcPanelHtml(pr, 'ord', ro)}</div>`;
 }
 function _accSet(id, field, val) {
   if (_accReadOnly()) { renderAksesoret(); return; }
   const a = (window._orderAksesoret || []).find(x => x.id === id);
   if (!a) return;
   if (field === 'qty') { const q = parseFloat(String(val).replace(',', '.')); a.qty = isFinite(q) && q >= 0 ? Math.round(q * 1000) / 1000 : 0; }
+  if (field === 'price') { const q = parseFloat(String(val).replace(',', '.')); a.price = isFinite(q) && q >= 0 ? _r2(q) : null; }
   if (field === 'bilancItemId') {
     a.bilancItemId = val || '';
     a.itemName = val ? _accItemName(val) : '';
+    a.price = val ? _accArticlePrice(val) : null;   // the new article's price (changeable)
     if (val) _accSaveLinks({ [a.key]: { itemId: val, name: a.name } });   // a correction is remembered too
   }
   window._accTouched = true;
